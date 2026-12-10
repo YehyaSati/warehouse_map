@@ -1,58 +1,3147 @@
-name: Build APK
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
+import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipDecoder, ZipEncoder;
+import 'package:file_picker/file_picker.dart' show FilePicker, FileType;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart' show launchUrl, LaunchMode;
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+// ============================================================
+//  خريطة المخزن — تطبيق لتنظيم القطع الإلكترونية (يعمل دون إنترنت)
+// ============================================================
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
+const kAccent = Color(0xFF3E91FF);
+const kArrow = Color(0xFFFF4D4D);
+const kWarn = Color(0xFFFF9F0A);
+const kCategories = [
+  'مقاومة',
+  'مكثف',
+  'ترانزستور',
+  'دايود',
+  'دارة متكاملة',
+  'أخرى',
+];
+const kBinColors = <int>[
+  0xFF3E91FF, // أزرق
+  0xFF34C759, // أخضر
+  0xFFFF9F0A, // برتقالي
+  0xFFAF52DE, // بنفسجي
+  0xFFFF375F, // وردي
+  0xFF30D5C8, // فيروزي
+  0xFFFFD60A, // أصفر
+  0xFF8E8E93, // رمادي
+  0xFFA2845E, // بني
+  0xFF64D2FF, // سماوي
+];
 
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
+IconData categoryIcon(String c) {
+  switch (c) {
+    case 'مقاومة':
+      return Icons.linear_scale;
+    case 'مكثف':
+      return Icons.sync_alt;
+    case 'ترانزستور':
+      return Icons.memory;
+    case 'دايود':
+      return Icons.arrow_right_alt;
+    case 'دارة متكاملة':
+      return Icons.developer_board;
+    default:
+      return Icons.category_outlined;
+  }
+}
 
-      - name: Generate Android project files
-        run: |
-          flutter create --platforms=android --project-name warehouse_map tmp_app
-          cp -r tmp_app/android ./android
-          rm -rf tmp_app
+// ------------------------------------------------------------
+//  النماذج
+// ------------------------------------------------------------
+class MapItem {
+  String id;
+  String name;
+  String? image;
+  double aspect;
 
-      - run: flutter pub get
+  MapItem({
+    required this.id,
+    required this.name,
+    this.image,
+    this.aspect = 1.5,
+  });
 
-      - run: flutter build apk --release
+  Map<String, dynamic> toJson() =>
+      {'id': id, 'name': name, 'image': image, 'aspect': aspect};
 
-      - name: Sign APK with the permanent key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: |
-          set -e
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "Missing secrets KEYSTORE_BASE64 or KEYSTORE_PASSWORD"
-            exit 1
-          fi
-          echo "$KEYSTORE_BASE64" | base64 -d > release.p12
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          IN=build/app/outputs/flutter-apk/app-release.apk
-          "$BT/zipalign" -p -f 4 "$IN" aligned.apk
-          "$BT/apksigner" sign \
-            --ks release.p12 --ks-type PKCS12 --ks-key-alias warehouse \
-            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
-            --out warehouse-map.apk aligned.apk
-          "$BT/apksigner" verify --print-certs warehouse-map.apk
-          rm -f release.p12
+  factory MapItem.fromJson(Map<String, dynamic> j) => MapItem(
+        id: j['id'] as String,
+        name: (j['name'] as String?) ?? 'الخريطة',
+        image: j['image'] as String?,
+        aspect: (j['aspect'] as num?)?.toDouble() ?? 1.5,
+      );
+}
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: warehouse-map-apk
-          path: warehouse-map.apk
-          
+class Bin {
+  String id;
+  String name;
+  String mapId;
+  double x; // 0..1 نسبة إلى عرض الصورة
+  double y; // 0..1 نسبة إلى ارتفاع الصورة
+  int color;
+
+  Bin({
+    required this.id,
+    required this.name,
+    required this.mapId,
+    required this.x,
+    required this.y,
+    this.color = 0xFF3E91FF,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'mapId': mapId,
+        'x': x,
+        'y': y,
+        'color': color,
+      };
+
+  factory Bin.fromJson(Map<String, dynamic> j, String defaultMapId) => Bin(
+        id: j['id'] as String,
+        name: j['name'] as String,
+        mapId: (j['mapId'] as String?) ?? defaultMapId,
+        x: (j['x'] as num).toDouble(),
+        y: (j['y'] as num).toDouble(),
+        color: (j['color'] as num?)?.toInt() ?? 0xFF3E91FF,
+      );
+}
+
+class Part {
+  String id;
+  String binId;
+  String name;
+  String category;
+  String value;
+  String notes;
+  int qty;
+  int minQty;
+  String? image; // اسم الملف داخل مجلد الصور
+  List<String> tags;
+
+  Part({
+    required this.id,
+    required this.binId,
+    required this.name,
+    required this.category,
+    this.value = '',
+    this.notes = '',
+    this.qty = 0,
+    this.minQty = 0,
+    this.image,
+    List<String>? tags,
+  }) : tags = tags ?? [];
+
+  /// ناقصة: لها حد أدنى والكمية أقل منه
+  bool get low => minQty > 0 && qty < minQty;
+  int get shortage => low ? minQty - qty : 0;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'binId': binId,
+        'name': name,
+        'category': category,
+        'value': value,
+        'notes': notes,
+        'qty': qty,
+        'minQty': minQty,
+        'image': image,
+        'tags': tags,
+      };
+
+  factory Part.fromJson(Map<String, dynamic> j) => Part(
+        id: j['id'] as String,
+        binId: j['binId'] as String,
+        name: j['name'] as String,
+        category: (j['category'] as String?) ?? 'أخرى',
+        value: (j['value'] as String?) ?? '',
+        notes: (j['notes'] as String?) ?? '',
+        qty: (j['qty'] as num?)?.toInt() ?? 0,
+        minQty: (j['minQty'] as num?)?.toInt() ?? 0,
+        image: j['image'] as String?,
+        tags: ((j['tags'] as List?) ?? []).map((e) => e.toString()).toList(),
+      );
+}
+
+// ------------------------------------------------------------
+//  المخزن المحلي (ملف JSON + مجلد صور داخل التطبيق)
+// ------------------------------------------------------------
+class Store extends ChangeNotifier {
+  late Directory dir;
+  bool dark = true;
+
+  int tab = 0;
+  String? currentMapId;
+  String? focusBinId;
+  int focusTick = 0;
+
+  final List<MapItem> maps = [];
+  final List<Bin> bins = [];
+  final List<Part> parts = [];
+
+  Future<void> _saving = Future.value();
+  int _idSeq = 0;
+
+  File get _file => File('${dir.path}/data.json');
+  Directory get imagesDir => Directory('${dir.path}/images');
+
+  Future<void> load() async {
+    dir = await getApplicationDocumentsDirectory();
+    await imagesDir.create(recursive: true);
+    try {
+      if (await _file.exists()) {
+        applyJson(jsonDecode(await _file.readAsString()) as Map<String, dynamic>);
+      }
+    } catch (_) {
+      // ملف تالف: نبدأ من جديد
+    }
+  }
+
+  Map<String, dynamic> toJson() => {
+        'version': 2,
+        'dark': dark,
+        'currentMap': currentMapId,
+        'maps': maps.map((m) => m.toJson()).toList(),
+        'bins': bins.map((b) => b.toJson()).toList(),
+        'parts': parts.map((p) => p.toJson()).toList(),
+      };
+
+  /// يطبّق بيانات JSON (من الملف المحلي أو من نسخة احتياطية)
+  void applyJson(Map<String, dynamic> j) {
+    dark = (j['dark'] as bool?) ?? true;
+    maps.clear();
+    bins.clear();
+    parts.clear();
+
+    for (final e in (j['maps'] as List?) ?? []) {
+      maps.add(MapItem.fromJson(Map<String, dynamic>.from(e as Map)));
+    }
+    // الصيغة القديمة: خريطة واحدة فقط
+    if (maps.isEmpty && j['mapImage'] != null) {
+      maps.add(MapItem(
+        id: newId(),
+        name: 'المخزن',
+        image: j['mapImage'] as String?,
+        aspect: (j['mapAspect'] as num?)?.toDouble() ?? 1.5,
+      ));
+    }
+    final defMap = maps.isNotEmpty ? maps.first.id : '';
+    for (final e in (j['bins'] as List?) ?? []) {
+      final b = Bin.fromJson(Map<String, dynamic>.from(e as Map), defMap);
+      if (mapById(b.mapId) == null) b.mapId = defMap;
+      bins.add(b);
+    }
+    for (final e in (j['parts'] as List?) ?? []) {
+      parts.add(Part.fromJson(Map<String, dynamic>.from(e as Map)));
+    }
+    final cm = j['currentMap'] as String?;
+    currentMapId = (cm != null && mapById(cm) != null)
+        ? cm
+        : (maps.isNotEmpty ? maps.first.id : null);
+  }
+
+  void changed() {
+    notifyListeners();
+    final data = jsonEncode(toJson());
+    _saving = _saving.then((_) async {
+      try {
+        await _file.writeAsString(data);
+      } catch (_) {}
+    });
+  }
+
+  String newId() => '${DateTime.now().microsecondsSinceEpoch}_${_idSeq++}';
+
+  // ---- الصور
+  String imgPath(String name) => '${imagesDir.path}/$name';
+
+  Future<String> importImage(XFile f) async {
+    final dot = f.path.lastIndexOf('.');
+    final ext =
+        (dot >= 0 && f.path.length - dot <= 5) ? f.path.substring(dot) : '.jpg';
+    final name = '${DateTime.now().microsecondsSinceEpoch}_${_idSeq++}$ext';
+    await File(f.path).copy(imgPath(name));
+    return name;
+  }
+
+  void deleteImage(String? name) {
+    if (name == null) return;
+    final f = File(imgPath(name));
+    f.exists().then((e) {
+      if (e) f.delete();
+    });
+  }
+
+  Future<double> readAspect(String name) async {
+    final bytes = await File(imgPath(name)).readAsBytes();
+    final img = await decodeImageFromList(bytes);
+    return img.width / img.height;
+  }
+
+  // ---- الخرائط
+  MapItem? get currentMap => mapById(currentMapId);
+
+  MapItem? mapById(String? id) {
+    for (final m in maps) {
+      if (m.id == id) return m;
+    }
+    return null;
+  }
+
+  MapItem addMap(String name, String image, double aspect) {
+    final m = MapItem(id: newId(), name: name, image: image, aspect: aspect);
+    maps.add(m);
+    currentMapId = m.id;
+    changed();
+    return m;
+  }
+
+  void setCurrentMap(String id) {
+    currentMapId = id;
+    focusBinId = null;
+    changed();
+  }
+
+  void deleteMap(MapItem m) {
+    for (final b in binsOf(m.id)) {
+      _dropBin(b);
+    }
+    deleteImage(m.image);
+    maps.remove(m);
+    if (currentMapId == m.id) {
+      currentMapId = maps.isNotEmpty ? maps.first.id : null;
+    }
+    changed();
+  }
+
+  // ---- العلب والقطع
+  Bin? binById(String? id) {
+    for (final b in bins) {
+      if (b.id == id) return b;
+    }
+    return null;
+  }
+
+  List<Bin> binsOf(String mapId) => bins.where((b) => b.mapId == mapId).toList();
+
+  List<Part> partsIn(String binId) =>
+      parts.where((p) => p.binId == binId).toList();
+
+  String binLabel(Bin? b) {
+    if (b == null) return '—';
+    if (maps.length > 1) {
+      final m = mapById(b.mapId);
+      if (m != null) return '${m.name} › ${b.name}';
+    }
+    return b.name;
+  }
+
+  List<String> get allTags {
+    final s = <String>{};
+    for (final p in parts) {
+      s.addAll(p.tags);
+    }
+    final l = s.toList()..sort((a, b) => norm(a).compareTo(norm(b)));
+    return l;
+  }
+
+  int get lowCount => parts.where((p) => p.low).length;
+
+  Bin addBin(String name, double x, double y, String mapId) {
+    final b = Bin(id: newId(), name: name, mapId: mapId, x: x, y: y);
+    bins.add(b);
+    changed();
+    return b;
+  }
+
+  void _dropBin(Bin b) {
+    for (final p in parts.where((p) => p.binId == b.id)) {
+      deleteImage(p.image);
+    }
+    parts.removeWhere((p) => p.binId == b.id);
+    bins.remove(b);
+    if (focusBinId == b.id) focusBinId = null;
+  }
+
+  void deleteBin(Bin b) {
+    _dropBin(b);
+    changed();
+  }
+
+  // ---- التنقل
+  void setTab(int i) {
+    tab = i;
+    notifyListeners();
+  }
+
+  void showOnMap(String binId) {
+    final b = binById(binId);
+    if (b == null) return;
+    currentMapId = b.mapId;
+    focusBinId = binId;
+    focusTick++;
+    tab = 0;
+    notifyListeners();
+  }
+
+  void clearFocus() {
+    if (focusBinId != null) {
+      focusBinId = null;
+      notifyListeners();
+    }
+  }
+
+  void toggleDark() {
+    dark = !dark;
+    changed();
+  }
+}
+
+final store = Store();
+
+// ------------------------------------------------------------
+//  أدوات مساعدة
+// ------------------------------------------------------------
+String norm(String s) {
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  final b = StringBuffer();
+  for (final r in s.toLowerCase().runes) {
+    final ch = String.fromCharCode(r);
+    final i = ar.indexOf(ch);
+    if (i >= 0) {
+      b.write(i);
+      continue;
+    }
+    switch (ch) {
+      case 'أ':
+      case 'إ':
+      case 'آ':
+        b.write('ا');
+        break;
+      case 'ة':
+        b.write('ه');
+        break;
+      case 'ى':
+        b.write('ي');
+        break;
+      case 'ـ':
+        break;
+      default:
+        b.write(ch);
+    }
+  }
+  return b.toString();
+}
+
+String latinDigits(String s) {
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  final b = StringBuffer();
+  for (final r in s.runes) {
+    final ch = String.fromCharCode(r);
+    final i = ar.indexOf(ch);
+    b.write(i >= 0 ? '$i' : ch);
+  }
+  return b.toString();
+}
+
+int parseIntLoose(String s) {
+  final t = latinDigits(s.trim());
+  return int.tryParse(t) ?? (double.tryParse(t)?.round() ?? 0);
+}
+
+String dateStamp() {
+  final d = DateTime.now();
+  String t(int n) => n.toString().padLeft(2, '0');
+  return '${d.year}-${t(d.month)}-${t(d.day)}';
+}
+
+bool isDark(BuildContext c) => Theme.of(c).brightness == Brightness.dark;
+Color panelColor(BuildContext c) => Theme.of(c).colorScheme.surface;
+Color innerColor(BuildContext c) =>
+    isDark(c) ? Colors.white.withOpacity(.07) : Colors.black.withOpacity(.05);
+Color onColor(Color c) =>
+    ThemeData.estimateBrightnessForColor(c) == Brightness.light
+        ? Colors.black
+        : Colors.white;
+
+BorderRadius groupRadius(int i, int n) {
+  const big = Radius.circular(26);
+  const small = Radius.circular(6);
+  return BorderRadius.vertical(
+    top: i == 0 ? big : small,
+    bottom: i == n - 1 ? big : small,
+  );
+}
+
+void snack(BuildContext c, String m) {
+  ScaffoldMessenger.of(c)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(m)));
+}
+
+Future<bool> confirmDialog(BuildContext context, String title, String msg) async {
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: Text(msg),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('تأكيد')),
+      ],
+    ),
+  );
+  return r ?? false;
+}
+
+Future<String?> askText(BuildContext context, String title,
+    {String initial = '', String? hint}) {
+  final c = TextEditingController(text: initial);
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: c,
+        autofocus: true,
+        decoration: InputDecoration(hintText: hint),
+        onSubmitted: (v) => Navigator.pop(ctx, v),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, c.text),
+            child: const Text('حفظ')),
+      ],
+    ),
+  );
+}
+
+/// يعرض اختيار (كاميرا / معرض) ويعيد اسم الملف المحفوظ داخل التطبيق
+Future<String?> pickImage(BuildContext context, {double maxWidth = 1200}) async {
+  final src = await showModalBottomSheet<ImageSource>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(height: 8),
+          ListTile(
+            leading: const Icon(Icons.photo_camera_outlined),
+            title: const Text('الكاميرا'),
+            onTap: () => Navigator.pop(ctx, ImageSource.camera),
+          ),
+          ListTile(
+            leading: const Icon(Icons.photo_library_outlined),
+            title: const Text('المعرض'),
+            onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+          ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    ),
+  );
+  if (src == null) return null;
+  try {
+    final f = await ImagePicker()
+        .pickImage(source: src, maxWidth: maxWidth, imageQuality: 85);
+    if (f == null) return null;
+    return await store.importImage(f);
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّر الحصول على الصورة');
+    return null;
+  }
+}
+
+Future<File?> pickAnyFile() async {
+  final r = await FilePicker.platform.pickFiles(type: FileType.any);
+  final path = r?.files.single.path;
+  if (path == null) return null;
+  return File(path);
+}
+
+void openPartForm(BuildContext context, {Part? item, String? binId}) {
+  Navigator.of(context).push(
+    MaterialPageRoute(builder: (_) => PartForm(item: item, binId: binId)),
+  );
+}
+
+Future<void> pickBinColor(BuildContext context, Bin bin) async {
+  final c = await showDialog<int>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('لون العلبة'),
+      content: Wrap(
+        spacing: 12,
+        runSpacing: 12,
+        children: [
+          for (final v in kBinColors)
+            GestureDetector(
+              onTap: () => Navigator.pop(ctx, v),
+              child: Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: Color(v),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                      color: bin.color == v ? Colors.white : Colors.transparent,
+                      width: 3),
+                ),
+                child: bin.color == v
+                    ? Icon(Icons.check, color: onColor(Color(v)))
+                    : null,
+              ),
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+      ],
+    ),
+  );
+  if (c != null) {
+    bin.color = c;
+    store.changed();
+  }
+}
+
+// ------------------------------------------------------------
+//  التصدير / الاستيراد / النسخ الاحتياطي
+// ------------------------------------------------------------
+String csvEsc(String s) {
+  final t = s.replaceAll('"', '""');
+  final needsQuotes =
+      t.contains(',') || t.contains('"') || t.contains('\n') || t.contains('\r');
+  return needsQuotes ? '"$t"' : t;
+}
+
+List<List<String>> parseCsv(String input) {
+  var text = input;
+  if (text.startsWith('\uFEFF')) text = text.substring(1);
+  final firstLine = text.split(RegExp(r'\r?\n')).first;
+  final commas = ','.allMatches(firstLine).length;
+  final semis = ';'.allMatches(firstLine).length;
+  final tabs = '\t'.allMatches(firstLine).length;
+  final delim = (tabs > commas && tabs > semis)
+      ? '\t'
+      : (semis > commas ? ';' : ',');
+
+  final rows = <List<String>>[];
+  var row = <String>[];
+  final cell = StringBuffer();
+  var inQuotes = false;
+  for (var i = 0; i < text.length; i++) {
+    final ch = text[i];
+    if (inQuotes) {
+      if (ch == '"') {
+        if (i + 1 < text.length && text[i + 1] == '"') {
+          cell.write('"');
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell.write(ch);
+      }
+    } else if (ch == '"') {
+      inQuotes = true;
+    } else if (ch == delim) {
+      row.add(cell.toString());
+      cell.clear();
+    } else if (ch == '\n' || ch == '\r') {
+      if (ch == '\r' && i + 1 < text.length && text[i + 1] == '\n') i++;
+      row.add(cell.toString());
+      cell.clear();
+      rows.add(row);
+      row = <String>[];
+    } else {
+      cell.write(ch);
+    }
+  }
+  if (cell.isNotEmpty || row.isNotEmpty) {
+    row.add(cell.toString());
+    rows.add(row);
+  }
+  return rows.where((r) => r.any((c) => c.trim().isNotEmpty)).toList();
+}
+
+/// جدول القطع: كل القطع أو الناقصة فقط (قائمة المشتريات)
+List<List<Object>> partsTable({bool onlyLow = false}) {
+  final src = store.parts.where((p) => !onlyLow || p.low).toList();
+  src.sort((a, b) {
+    final la = norm(store.binLabel(store.binById(a.binId)));
+    final lb = norm(store.binLabel(store.binById(b.binId)));
+    final c = la.compareTo(lb);
+    return c != 0 ? c : norm(a.name).compareTo(norm(b.name));
+  });
+  final rows = <List<Object>>[
+    onlyLow
+        ? <Object>[
+            'الخريطة', 'العلبة', 'اسم القطعة', 'التصنيف', 'القيمة',
+            'المتوفر', 'الحد الأدنى', 'الناقص', 'الوسوم',
+          ]
+        : <Object>[
+            'الخريطة', 'العلبة', 'اسم القطعة', 'التصنيف', 'القيمة',
+            'الكمية', 'الحد الأدنى', 'الوسوم', 'ملاحظات',
+          ],
+  ];
+  for (final p in src) {
+    final bin = store.binById(p.binId);
+    final map = store.mapById(bin?.mapId);
+    final tags = p.tags.join(' | ');
+    final mapName = map?.name ?? '';
+    final binName = bin?.name ?? '';
+    if (onlyLow) {
+      rows.add(<Object>[
+        mapName, binName, p.name, p.category, p.value,
+        p.qty, p.minQty, p.shortage, tags,
+      ]);
+    } else {
+      rows.add(<Object>[
+        mapName, binName, p.name, p.category, p.value,
+        p.qty, p.minQty, tags, p.notes,
+      ]);
+    }
+  }
+  return rows;
+}
+
+/// ينشئ ملف xlsx بسيطاً (ورقة واحدة، من اليمين إلى اليسار)
+List<int> buildXlsx(String sheetName, List<List<Object>> rows) {
+  String esc(String s) => s
+      .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+
+  String colName(int i) {
+    var s = '';
+    var n = i + 1;
+    while (n > 0) {
+      final r = (n - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      n = (n - 1) ~/ 26;
+    }
+    return s;
+  }
+
+  final colCount = rows.fold<int>(0, (m, r) => math.max(m, r.length));
+  final widths = List<int>.filled(colCount, 10);
+  for (final r in rows) {
+    for (var c = 0; c < r.length; c++) {
+      final len = '${r[c]}'.length + 3;
+      if (len > widths[c]) widths[c] = len > 40 ? 40 : len;
+    }
+  }
+
+  final sb = StringBuffer();
+  for (var r = 0; r < rows.length; r++) {
+    sb.write('<row r="${r + 1}">');
+    for (var c = 0; c < rows[r].length; c++) {
+      final ref = '${colName(c)}${r + 1}';
+      final v = rows[r][c];
+      if (v is num) {
+        sb.write('<c r="$ref"><v>$v</v></c>');
+      } else {
+        final text = '$v';
+        if (text.isEmpty) continue;
+        final st = r == 0 ? ' s="1"' : '';
+        sb.write(
+            '<c r="$ref" t="inlineStr"$st><is><t xml:space="preserve">${esc(text)}</t></is></c>');
+      }
+    }
+    sb.write('</row>');
+  }
+  final cols = StringBuffer();
+  for (var c = 0; c < colCount; c++) {
+    cols.write('<col min="${c + 1}" max="${c + 1}" width="${widths[c]}" customWidth="1"/>');
+  }
+
+  const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  final sheet = '$xmlHead'
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+      '<sheetViews><sheetView workbookViewId="0" rightToLeft="1">'
+      '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+      '</sheetView></sheetViews>'
+      '<cols>$cols</cols>'
+      '<sheetData>$sb</sheetData>'
+      '</worksheet>';
+
+  final contentTypes = '$xmlHead'
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+      '<Default Extension="xml" ContentType="application/xml"/>'
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+      '</Types>';
+
+  final rels = '$xmlHead'
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+      '</Relationships>';
+
+  final workbook = '$xmlHead'
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      '<sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets>'
+      '</workbook>';
+
+  final wbRels = '$xmlHead'
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+      '</Relationships>';
+
+  final styles = '$xmlHead'
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+      '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+      '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+      '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+      '<fill><patternFill patternType="gray125"/></fill></fills>'
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+      '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+      '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+      '</styleSheet>';
+
+  final arc = Archive();
+  void add(String name, String content) {
+    final b = utf8.encode(content);
+    arc.addFile(ArchiveFile(name, b.length, b));
+  }
+
+  add('[Content_Types].xml', contentTypes);
+  add('_rels/.rels', rels);
+  add('xl/workbook.xml', workbook);
+  add('xl/_rels/workbook.xml.rels', wbRels);
+  add('xl/styles.xml', styles);
+  add('xl/worksheets/sheet1.xml', sheet);
+  return ZipEncoder().encode(arc) ?? <int>[];
+}
+
+Future<void> shareFile(BuildContext context, String name, List<int> bytes,
+    String mime, String subject) async {
+  try {
+    final tmp = await getTemporaryDirectory();
+    final f = File('${tmp.path}/$name');
+    await f.writeAsBytes(bytes, flush: true);
+    await Share.shareXFiles([XFile(f.path, mimeType: mime)], subject: subject);
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّر إنشاء الملف');
+  }
+}
+
+Future<void> exportParts(BuildContext context,
+    {required bool xlsx, bool onlyLow = false}) async {
+  final rows = partsTable(onlyLow: onlyLow);
+  if (rows.length <= 1) {
+    snack(context, onlyLow ? 'لا توجد قطع ناقصة' : 'لا توجد قطع لتصديرها');
+    return;
+  }
+  final base = onlyLow ? 'shopping_list' : 'warehouse_parts';
+  final stamp = dateStamp();
+  final subject = onlyLow ? 'قائمة المشتريات' : 'قطع المخزن';
+  if (xlsx) {
+    final bytes = buildXlsx(onlyLow ? 'الناقص' : 'القطع', rows);
+    await shareFile(
+      context,
+      '${base}_$stamp.xlsx',
+      bytes,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      subject,
+    );
+  } else {
+    final text =
+        rows.map((r) => r.map((c) => csvEsc('$c')).join(',')).join('\r\n');
+    // BOM كي يعرض Excel الحروف العربية بشكل صحيح
+    await shareFile(
+      context,
+      '${base}_$stamp.csv',
+      [0xEF, 0xBB, 0xBF, ...utf8.encode(text)],
+      'text/csv',
+      subject,
+    );
+  }
+}
+
+void showExportSheet(BuildContext context) {
+  showModalBottomSheet(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(height: 8),
+          ListTile(
+            leading: const Icon(Icons.table_chart_outlined),
+            title: const Text('ملف Excel (.xlsx)'),
+            onTap: () {
+              Navigator.pop(ctx);
+              exportParts(context, xlsx: true);
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.description_outlined),
+            title: const Text('ملف CSV'),
+            onTap: () {
+              Navigator.pop(ctx);
+              exportParts(context, xlsx: false);
+            },
+          ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    ),
+  );
+}
+
+Future<void> importCsv(BuildContext context) async {
+  if (store.maps.isEmpty) {
+    snack(context, 'أضف صورة للمخزن أولاً من تبويب الخريطة');
+    return;
+  }
+  final file = await pickAnyFile();
+  if (file == null) return;
+  try {
+    final text = utf8.decode(await file.readAsBytes(), allowMalformed: true);
+    final rows = parseCsv(text);
+    if (!context.mounted) return;
+    if (rows.length < 2) {
+      snack(context, 'الملف فارغ أو لا يحتوي بيانات');
+      return;
+    }
+    final header = rows.first.map((h) => norm(h.trim())).toList();
+    int col(List<String> names) {
+      final n = names.map(norm).toList();
+      for (var i = 0; i < header.length; i++) {
+        if (n.contains(header[i])) return i;
+      }
+      return -1;
+    }
+
+    final cMap = col(['الخريطة', 'map']);
+    final cBin = col(['العلبة', 'علبة', 'bin', 'box']);
+    final cName = col(['اسم القطعة', 'الاسم', 'القطعة', 'name', 'part']);
+    final cCat = col(['التصنيف', 'الفئة', 'category', 'type']);
+    final cVal = col(['القيمة', 'value']);
+    final cQty = col(['الكمية', 'المتوفر', 'العدد', 'qty', 'quantity']);
+    final cMin = col(['الحد الأدنى', 'min', 'minimum']);
+    final cTags = col(['الوسوم', 'وسوم', 'tags']);
+    final cNotes = col(['ملاحظات', 'notes']);
+    if (cName < 0) {
+      snack(context, 'لم أجد عمود "اسم القطعة" في الملف');
+      return;
+    }
+    String cell(List<String> r, int c) =>
+        (c >= 0 && c < r.length) ? r[c].trim() : '';
+
+    var added = 0, updated = 0, newBins = 0;
+    for (var i = 1; i < rows.length; i++) {
+      final r = rows[i];
+      final name = cell(r, cName);
+      if (name.isEmpty) continue;
+
+      MapItem map = store.currentMap ?? store.maps.first;
+      final mapName = cell(r, cMap);
+      if (mapName.isNotEmpty) {
+        for (final m in store.maps) {
+          if (norm(m.name) == norm(mapName)) map = m;
+        }
+      }
+      var binName = cell(r, cBin);
+      if (binName.isEmpty) binName = 'مستورد';
+      Bin? bin;
+      for (final b in store.bins) {
+        if (b.mapId == map.id && norm(b.name) == norm(binName)) {
+          bin = b;
+          break;
+        }
+      }
+      if (bin == null) {
+        final k = newBins;
+        bin = Bin(
+          id: store.newId(),
+          name: binName,
+          mapId: map.id,
+          x: 0.1 + (k % 6) * 0.15,
+          y: 0.1 + ((k ~/ 6) % 6) * 0.15,
+        );
+        store.bins.add(bin);
+        newBins++;
+      }
+
+      final value = cell(r, cVal);
+      final catRaw = cell(r, cCat);
+      var category = 'أخرى';
+      for (final k in kCategories) {
+        if (norm(k) == norm(catRaw)) category = k;
+      }
+      final tags = <String>[];
+      if (catRaw.isNotEmpty && category == 'أخرى' && norm(catRaw) != norm('أخرى')) {
+        tags.add(catRaw);
+      }
+      for (final t in cell(r, cTags).split(RegExp(r'[|;،]'))) {
+        final tt = t.trim();
+        if (tt.isNotEmpty && !tags.contains(tt)) tags.add(tt);
+      }
+
+      Part? ex;
+      for (final p in store.parts) {
+        if (p.binId == bin.id &&
+            norm(p.name) == norm(name) &&
+            norm(p.value) == norm(value)) {
+          ex = p;
+          break;
+        }
+      }
+      if (ex != null) {
+        if (cQty >= 0) ex.qty = parseIntLoose(cell(r, cQty));
+        if (cMin >= 0) ex.minQty = parseIntLoose(cell(r, cMin));
+        if (catRaw.isNotEmpty) ex.category = category;
+        for (final t in tags) {
+          if (!ex.tags.contains(t)) ex.tags.add(t);
+        }
+        final n = cell(r, cNotes);
+        if (n.isNotEmpty) ex.notes = n;
+        updated++;
+      } else {
+        store.parts.add(Part(
+          id: store.newId(),
+          binId: bin.id,
+          name: name,
+          category: category,
+          value: value,
+          qty: parseIntLoose(cell(r, cQty)),
+          minQty: parseIntLoose(cell(r, cMin)),
+          notes: cell(r, cNotes),
+          tags: tags,
+        ));
+        added++;
+      }
+    }
+    store.changed();
+    final extra = newBins > 0
+        ? ' وأُنشئت $newBins علبة جديدة على الخريطة، حرّكها إلى أماكنها.'
+        : '';
+    snack(context, 'تمت إضافة $added وتحديث $updated قطعة.$extra');
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّرت قراءة الملف');
+  }
+}
+
+Future<void> exportBackup(BuildContext context) async {
+  try {
+    final arc = Archive();
+    final j = utf8.encode(jsonEncode(store.toJson()));
+    arc.addFile(ArchiveFile('data.json', j.length, j));
+    final used = <String>{};
+    for (final m in store.maps) {
+      if (m.image != null) used.add(m.image!);
+    }
+    for (final p in store.parts) {
+      if (p.image != null) used.add(p.image!);
+    }
+    for (final n in used) {
+      final f = File(store.imgPath(n));
+      if (await f.exists()) {
+        final b = await f.readAsBytes();
+        arc.addFile(ArchiveFile('images/$n', b.length, b));
+      }
+    }
+    final bytes = ZipEncoder().encode(arc) ?? <int>[];
+    if (!context.mounted) return;
+    await shareFile(context, 'warehouse_backup_${dateStamp()}.zip', bytes,
+        'application/zip', 'نسخة احتياطية - خريطة المخزن');
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّر إنشاء النسخة الاحتياطية');
+  }
+}
+
+Future<void> restoreBackup(BuildContext context) async {
+  final f = await pickAnyFile();
+  if (f == null) return;
+  try {
+    final archive = ZipDecoder().decodeBytes(await f.readAsBytes());
+    ArchiveFile? dataFile;
+    for (final a in archive) {
+      if (a.isFile && a.name == 'data.json') dataFile = a;
+    }
+    if (dataFile == null) throw Exception('no data');
+    final json =
+        jsonDecode(utf8.decode(dataFile.content as List<int>)) as Map<String, dynamic>;
+    if (!context.mounted) return;
+    final ok = await confirmDialog(
+      context,
+      'استعادة النسخة الاحتياطية',
+      'سيتم استبدال كل البيانات الحالية (الخرائط والعلب والقطع والصور) ببيانات النسخة. هل تريد المتابعة؟',
+    );
+    if (!ok) return;
+    final dir = store.imagesDir;
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await dir.create(recursive: true);
+    for (final a in archive) {
+      if (a.isFile && a.name.startsWith('images/')) {
+        final name = a.name.substring(7);
+        if (name.isEmpty || name.contains('/') || name.contains('..')) continue;
+        await File('${dir.path}/$name').writeAsBytes(a.content as List<int>);
+      }
+    }
+    store.applyJson(json);
+    store.changed();
+    if (context.mounted) snack(context, 'تمت استعادة النسخة الاحتياطية');
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّرت قراءة النسخة الاحتياطية');
+  }
+}
+
+Future<void> openDatasheet(
+    BuildContext context, String name, String value, String category) async {
+  final v = value.trim();
+  final isChip = ['ترانزستور', 'دايود', 'دارة متكاملة'].contains(category);
+  final key = (isChip && v.isNotEmpty) ? v : '${name.trim()} $v'.trim();
+  if (key.isEmpty) {
+    snack(context, 'اكتب اسم القطعة أو رقمها أولاً');
+    return;
+  }
+  final uri = Uri.https('www.google.com', '/search', {'q': '$key datasheet'});
+  try {
+    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!ok && context.mounted) snack(context, 'تعذّر فتح المتصفح');
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذّر فتح المتصفح');
+  }
+}
+
+// ------------------------------------------------------------
+//  السمة — ليلي بأسلوب Samsung One UI (أسود AMOLED + زوايا دائرية كبيرة)
+// ------------------------------------------------------------
+ThemeData buildTheme(Brightness b) {
+  final dark = b == Brightness.dark;
+  final bg = dark ? Colors.black : const Color(0xFFF2F2F7);
+  final card = dark ? const Color(0xFF1D1D1F) : Colors.white;
+  final scheme = ColorScheme.fromSeed(seedColor: kAccent, brightness: b)
+      .copyWith(primary: kAccent, surface: card);
+  return ThemeData(
+    useMaterial3: true,
+    brightness: b,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: bg,
+    appBarTheme: AppBarTheme(
+      backgroundColor: bg,
+      surfaceTintColor: Colors.transparent,
+      scrolledUnderElevation: 0,
+      centerTitle: false,
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: bg,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: kAccent.withOpacity(.22),
+      height: 70,
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: card,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+      ),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: card,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(18),
+        borderSide: BorderSide.none,
+      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(0, 50),
+        shape: const StadiumBorder(),
+      ),
+    ),
+    floatingActionButtonTheme: const FloatingActionButtonThemeData(
+      shape: StadiumBorder(),
+    ),
+  );
+}
+
+final lightTheme = buildTheme(Brightness.light);
+final darkTheme = buildTheme(Brightness.dark);
+
+// ------------------------------------------------------------
+//  التطبيق
+// ------------------------------------------------------------
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await store.load();
+  runApp(const App());
+}
+
+class App extends StatelessWidget {
+  const App({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) => MaterialApp(
+        title: 'خريطة المخزن',
+        debugShowCheckedModeBanner: false,
+        locale: const Locale('ar'),
+        supportedLocales: const [Locale('ar')],
+        localizationsDelegates: const [
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        themeMode: store.dark ? ThemeMode.dark : ThemeMode.light,
+        theme: lightTheme,
+        darkTheme: darkTheme,
+        home: const Home(),
+      ),
+    );
+  }
+}
+
+class Home extends StatelessWidget {
+  const Home({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final low = store.lowCount;
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: (store.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
+              .copyWith(statusBarColor: Colors.transparent),
+          child: Scaffold(
+            body: IndexedStack(
+              index: store.tab,
+              children: const [
+                MapPage(),
+                PartsPage(),
+                ShoppingPage(),
+                ToolsPage(),
+              ],
+            ),
+            bottomNavigationBar: NavigationBar(
+              selectedIndex: store.tab,
+              onDestinationSelected: store.setTab,
+              destinations: [
+                const NavigationDestination(
+                  icon: Icon(Icons.map_outlined),
+                  selectedIcon: Icon(Icons.map),
+                  label: 'الخريطة',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.inventory_2_outlined),
+                  selectedIcon: Icon(Icons.inventory_2),
+                  label: 'القطع',
+                ),
+                NavigationDestination(
+                  icon: Badge(
+                    isLabelVisible: low > 0,
+                    label: Text('$low'),
+                    child: const Icon(Icons.shopping_cart_outlined),
+                  ),
+                  selectedIcon: Badge(
+                    isLabelVisible: low > 0,
+                    label: Text('$low'),
+                    child: const Icon(Icons.shopping_cart),
+                  ),
+                  label: 'الناقص',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.build_outlined),
+                  selectedIcon: Icon(Icons.build),
+                  label: 'الأدوات',
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class ThemeButton extends StatelessWidget {
+  const ThemeButton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) => IconButton(
+        tooltip: 'الوضع الليلي / النهاري',
+        onPressed: store.toggleDark,
+        icon: Icon(
+            store.dark ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  صفحة الخريطة
+// ------------------------------------------------------------
+class _Geom {
+  final double w, h, dx, dy;
+  const _Geom(this.w, this.h, this.dx, this.dy);
+}
+
+Matrix4 _matrix(double s, double tx, double ty) =>
+    Matrix4(s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1);
+
+double _clampD(double v, double lo, double hi) =>
+    v < lo ? lo : (v > hi ? hi : v);
+
+class MapPage extends StatefulWidget {
+  const MapPage({super.key});
+
+  @override
+  State<MapPage> createState() => _MapPageState();
+}
+
+class _MapPageState extends State<MapPage> with SingleTickerProviderStateMixin {
+  final ctrl = TransformationController();
+  late final AnimationController anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 550));
+
+  Size view = Size.zero;
+  bool addMode = false;
+  String? movingId;
+  int lastTick = 0;
+  String? lastMapId;
+
+  double _s0 = 1, _x0 = 0, _y0 = 0, _s1 = 1, _x1 = 0, _y1 = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    lastTick = store.focusTick;
+    lastMapId = store.currentMapId;
+    anim.addListener(_onAnim);
+    store.addListener(_onStore);
+  }
+
+  @override
+  void dispose() {
+    store.removeListener(_onStore);
+    anim.dispose();
+    ctrl.dispose();
+    super.dispose();
+  }
+
+  void _onAnim() {
+    final t = Curves.easeInOut.transform(anim.value);
+    ctrl.value = _matrix(
+      _s0 + (_s1 - _s0) * t,
+      _x0 + (_x1 - _x0) * t,
+      _y0 + (_y1 - _y0) * t,
+    );
+  }
+
+  void _animateTo(double s, double tx, double ty) {
+    final m = ctrl.value.storage;
+    _s0 = m[0];
+    _x0 = m[12];
+    _y0 = m[13];
+    _s1 = s;
+    _x1 = tx;
+    _y1 = ty;
+    anim.forward(from: 0);
+  }
+
+  void _onStore() {
+    if (store.currentMapId != lastMapId) {
+      lastMapId = store.currentMapId;
+      anim.stop();
+      ctrl.value = Matrix4.identity();
+      addMode = false;
+      movingId = null;
+    }
+    if (store.focusTick != lastTick) {
+      lastTick = store.focusTick;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusOn(store.focusBinId);
+      });
+    }
+  }
+
+  _Geom _geom(Size v, double aspect) {
+    double w = v.width;
+    double h = w / aspect;
+    if (h > v.height) {
+      h = v.height;
+      w = h * aspect;
+    }
+    return _Geom(w, h, (v.width - w) / 2, (v.height - h) / 2);
+  }
+
+  void _focusOn(String? binId) {
+    final b = store.binById(binId);
+    final cm = store.currentMap;
+    if (b == null || cm == null || view == Size.zero) return;
+    setState(() {
+      addMode = false;
+      movingId = null;
+    });
+    final g = _geom(view, cm.aspect);
+    const s = 3.0;
+    final px = g.dx + b.x * g.w;
+    final py = g.dy + b.y * g.h;
+    final tx = _clampD(view.width / 2 - s * px, view.width - s * view.width, 0);
+    final ty =
+        _clampD(view.height / 2 - s * py, view.height - s * view.height, 0);
+    _animateTo(s, tx, ty);
+  }
+
+  // ---- إدارة الخرائط
+  Future<void> _addMap() async {
+    final img = await pickImage(context, maxWidth: 2600);
+    if (img == null || !mounted) return;
+    final aspect = await store.readAspect(img);
+    if (!mounted) return;
+    final def = 'خريطة ${store.maps.length + 1}';
+    final name = await askText(context, 'اسم الخريطة', initial: def);
+    if (name == null) {
+      store.deleteImage(img);
+      return;
+    }
+    store.addMap(name.trim().isEmpty ? def : name.trim(), img, aspect);
+  }
+
+  Future<void> _changeImage() async {
+    final cm = store.currentMap;
+    if (cm == null) return;
+    final img = await pickImage(context, maxWidth: 2600);
+    if (img == null || !mounted) return;
+    final aspect = await store.readAspect(img);
+    final old = cm.image;
+    cm.image = img;
+    cm.aspect = aspect;
+    store.deleteImage(old);
+    anim.stop();
+    ctrl.value = Matrix4.identity();
+    store.changed();
+  }
+
+  Future<void> _renameMap() async {
+    final cm = store.currentMap;
+    if (cm == null) return;
+    final n = await askText(context, 'اسم الخريطة', initial: cm.name);
+    if (n != null && n.trim().isNotEmpty) {
+      cm.name = n.trim();
+      store.changed();
+    }
+  }
+
+  Future<void> _deleteMap() async {
+    final cm = store.currentMap;
+    if (cm == null) return;
+    final n = store.binsOf(cm.id).length;
+    final ok = await confirmDialog(
+      context,
+      'حذف الخريطة',
+      n == 0
+          ? 'سيتم حذف الخريطة "${cm.name}".'
+          : 'سيتم حذف الخريطة "${cm.name}" مع $n علبة وكل القطع التي بداخلها.',
+    );
+    if (ok) store.deleteMap(cm);
+  }
+
+  Future<void> _onMapTap(Offset p, _Geom g, MapItem cm) async {
+    final nx = _clampD(p.dx / g.w, 0, 1);
+    final ny = _clampD(p.dy / g.h, 0, 1);
+    if (movingId != null) {
+      final b = store.binById(movingId);
+      if (b != null) {
+        b.x = nx;
+        b.y = ny;
+        store.changed();
+      }
+      setState(() => movingId = null);
+    } else if (addMode) {
+      setState(() => addMode = false);
+      final name = await askText(context, 'اسم العلبة',
+          hint: 'مثال: A1 أو مقاومات 1/4W');
+      if (name != null && name.trim().isNotEmpty && mounted) {
+        final b = store.addBin(name.trim(), nx, ny, cm.id);
+        _openBin(b);
+      }
+    } else {
+      store.clearFocus();
+    }
+  }
+
+  void _openBin(Bin b) {
+    store.clearFocus();
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => BinSheet(
+        binId: b.id,
+        onMove: () => setState(() => movingId = b.id),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final cm = store.currentMap;
+        return SafeArea(
+          bottom: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(24, 20, 8, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'خريطة المخزن',
+                        style: Theme.of(context)
+                            .textTheme
+                            .headlineMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    const ThemeButton(),
+                  ],
+                ),
+              ),
+              if (cm != null) _mapsRow(context),
+              if (addMode || movingId != null)
+                _banner(context)
+              else if (cm != null)
+                _toolbar(context),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(28),
+                    child: Container(
+                      color: panelColor(context),
+                      child: (cm != null && cm.image != null)
+                          ? _map(context, cm)
+                          : _empty(context),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _mapsRow(BuildContext context) {
+    return SizedBox(
+      height: 48,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          for (final m in store.maps)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 8),
+              child: ChoiceChip(
+                label: Text(m.name),
+                selected: m.id == store.currentMapId,
+                onSelected: (_) => store.setCurrentMap(m.id),
+              ),
+            ),
+          ActionChip(
+            avatar: const Icon(Icons.add, size: 18),
+            label: const Text('خريطة'),
+            onPressed: _addMap,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _toolbar(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          FilledButton.tonalIcon(
+            onPressed: () => setState(() => addMode = true),
+            icon: const Icon(Icons.add_location_alt_outlined),
+            label: const Text('إضافة علبة'),
+          ),
+          const Spacer(),
+          IconButton(
+            tooltip: 'إعادة ضبط التكبير',
+            onPressed: () => _animateTo(1, 0, 0),
+            icon: const Icon(Icons.zoom_out_map),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'خيارات الخريطة',
+            icon: const Icon(Icons.more_vert),
+            onSelected: (v) {
+              if (v == 'image') _changeImage();
+              if (v == 'rename') _renameMap();
+              if (v == 'delete') _deleteMap();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'image', child: Text('تغيير صورة الخريطة')),
+              PopupMenuItem(value: 'rename', child: Text('إعادة تسمية الخريطة')),
+              PopupMenuItem(value: 'delete', child: Text('حذف الخريطة')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _banner(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: kAccent.withOpacity(.16),
+        borderRadius: BorderRadius.circular(22),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.touch_app_outlined, color: kAccent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(movingId != null
+                ? 'اضغط على الصورة لتحديد الموقع الجديد'
+                : 'اضغط على الصورة لتحديد مكان العلبة'),
+          ),
+          TextButton(
+            onPressed: () => setState(() {
+              addMode = false;
+              movingId = null;
+            }),
+            child: const Text('إلغاء'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _empty(BuildContext context) {
+    final t = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.add_photo_alternate_outlined,
+                size: 72, color: t.colorScheme.onSurfaceVariant),
+            const SizedBox(height: 16),
+            Text('أضف صورة لمخزنك',
+                style: t.textTheme.titleLarge
+                    ?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            Text(
+              'صوّر الرف أو الخزانة التي فيها العلب، ثم حدّد مكان كل علبة على الصورة.',
+              textAlign: TextAlign.center,
+              style: t.textTheme.bodyMedium
+                  ?.copyWith(color: t.colorScheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: _addMap,
+              icon: const Icon(Icons.image_outlined),
+              label: const Text('اختيار صورة'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _map(BuildContext context, MapItem cm) {
+    return LayoutBuilder(builder: (context, c) {
+      view = Size(c.maxWidth, c.maxHeight);
+      final g = _geom(view, cm.aspect);
+      final mapBins = store.binsOf(cm.id);
+      return InteractiveViewer(
+        transformationController: ctrl,
+        minScale: 1,
+        maxScale: 10,
+        child: SizedBox(
+          width: view.width,
+          height: view.height,
+          child: Stack(
+            children: [
+              Positioned(
+                left: g.dx,
+                top: g.dy,
+                width: g.w,
+                height: g.h,
+                child: GestureDetector(
+                  onTapUp: (d) => _onMapTap(d.localPosition, g, cm),
+                  child: Image.file(
+                    File(store.imgPath(cm.image!)),
+                    fit: BoxFit.fill,
+                    gaplessPlayback: true,
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: AnimatedBuilder(
+                  animation: ctrl,
+                  builder: (context, _) {
+                    final s = ctrl.value.getMaxScaleOnAxis();
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        for (final b in mapBins) _marker(b, g, s),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _marker(Bin b, _Geom g, double s) {
+    final items = store.partsIn(b.id);
+    return Positioned(
+      left: g.dx + b.x * g.w,
+      top: g.dy + b.y * g.h,
+      child: FractionalTranslation(
+        translation: const Offset(-0.5, -0.5),
+        child: Transform.scale(
+          scale: 1 / s, // يبقى حجم العلامة ثابتاً عند التكبير
+          child: GestureDetector(
+            onTap: () => _openBin(b),
+            child: BinMarker(
+              bin: b,
+              count: items.length,
+              low: items.any((p) => p.low),
+              focused: store.focusBinId == b.id,
+              moving: movingId == b.id,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class BinMarker extends StatelessWidget {
+  final Bin bin;
+  final int count;
+  final bool low;
+  final bool focused;
+  final bool moving;
+
+  const BinMarker({
+    super.key,
+    required this.bin,
+    required this.count,
+    required this.low,
+    required this.focused,
+    required this.moving,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = focused ? kArrow : Color(bin.color);
+    final fg = onColor(color);
+    final pill = Opacity(
+      opacity: moving ? .45 : 1,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: color.withOpacity(.93),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white, width: 1.5),
+          boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 6)],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.inventory_2_outlined, size: 14, color: fg),
+            const SizedBox(width: 4),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 90),
+              child: Text(
+                bin.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    color: fg, fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ),
+            if (count > 0) ...[
+              const SizedBox(width: 5),
+              Text('$count',
+                  style: TextStyle(color: fg.withOpacity(.75), fontSize: 11)),
+            ],
+            if (low) ...[
+              const SizedBox(width: 4),
+              Icon(Icons.warning_amber_rounded, size: 14, color: fg),
+            ],
+          ],
+        ),
+      ),
+    );
+    if (!focused) return pill;
+    // السهم فوق العلبة، والفراغ أسفلها يبقي مركز العلبة على النقطة المحددة
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [const BouncingArrow(), pill, const SizedBox(height: 40)],
+    );
+  }
+}
+
+class BouncingArrow extends StatefulWidget {
+  const BouncingArrow({super.key});
+
+  @override
+  State<BouncingArrow> createState() => _BouncingArrowState();
+}
+
+class _BouncingArrowState extends State<BouncingArrow>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 600))
+    ..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: c,
+      builder: (context, child) =>
+          Transform.translate(offset: Offset(0, 8 * c.value), child: child),
+      child: const SizedBox(
+        height: 40,
+        child: Icon(
+          Icons.arrow_downward_rounded,
+          size: 40,
+          color: kArrow,
+          shadows: [Shadow(color: Colors.black54, blurRadius: 6)],
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  نافذة محتويات العلبة
+// ------------------------------------------------------------
+class BinSheet extends StatelessWidget {
+  final String binId;
+  final VoidCallback onMove;
+
+  const BinSheet({super.key, required this.binId, required this.onMove});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final bin = store.binById(binId);
+        if (bin == null) return const SizedBox.shrink();
+        final items = store.partsIn(binId);
+        final total = items.fold<int>(0, (a, p) => a + p.qty);
+        final t = Theme.of(context);
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * .78),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(24, 22, 8, 8),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 14,
+                      height: 14,
+                      margin: const EdgeInsetsDirectional.only(end: 10),
+                      decoration: BoxDecoration(
+                          color: Color(bin.color), shape: BoxShape.circle),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(bin.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: t.textTheme.titleLarge
+                                  ?.copyWith(fontWeight: FontWeight.w700)),
+                          Text('${items.length} صنف • $total قطعة',
+                              style: t.textTheme.bodySmall?.copyWith(
+                                  color: t.colorScheme.onSurfaceVariant)),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'لون العلبة',
+                      icon: const Icon(Icons.palette_outlined),
+                      onPressed: () => pickBinColor(context, bin),
+                    ),
+                    IconButton(
+                      tooltip: 'تعديل الاسم',
+                      icon: const Icon(Icons.edit_outlined),
+                      onPressed: () async {
+                        final n = await askText(context, 'تعديل اسم العلبة',
+                            initial: bin.name);
+                        if (n != null && n.trim().isNotEmpty) {
+                          bin.name = n.trim();
+                          store.changed();
+                        }
+                      },
+                    ),
+                    IconButton(
+                      tooltip: 'نقل على الخريطة',
+                      icon: const Icon(Icons.open_with),
+                      onPressed: () {
+                        Navigator.pop(context);
+                        onMove();
+                      },
+                    ),
+                    IconButton(
+                      tooltip: 'حذف العلبة',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () async {
+                        final msg = items.isEmpty
+                            ? 'سيتم حذف العلبة "${bin.name}".'
+                            : 'سيتم حذف العلبة "${bin.name}" مع ${items.length} صنف بداخلها.';
+                        final ok = await confirmDialog(context, 'حذف العلبة', msg);
+                        if (ok && context.mounted) {
+                          store.deleteBin(bin);
+                          Navigator.pop(context);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: items.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Text('العلبة فارغة',
+                            textAlign: TextAlign.center,
+                            style: t.textTheme.bodyMedium?.copyWith(
+                                color: t.colorScheme.onSurfaceVariant)),
+                      )
+                    : ListView.builder(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                        itemCount: items.length,
+                        itemBuilder: (c, i) => GroupItem(
+                          index: i,
+                          count: items.length,
+                          color: innerColor(c),
+                          child: PartTile(
+                              item: items[i], showBin: false, showLocate: false),
+                        ),
+                      ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                    16, 8, 16, 16 + MediaQuery.of(context).viewPadding.bottom),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: () => openPartForm(context, binId: binId),
+                    icon: const Icon(Icons.add),
+                    label: const Text('إضافة قطعة'),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  عناصر القوائم
+// ------------------------------------------------------------
+class GroupItem extends StatelessWidget {
+  final int index, count;
+  final Color color;
+  final Widget child;
+
+  const GroupItem({
+    super.key,
+    required this.index,
+    required this.count,
+    required this.color,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Material(
+        color: color,
+        borderRadius: groupRadius(index, count),
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
+    );
+  }
+}
+
+class PartThumb extends StatelessWidget {
+  final Part item;
+  const PartThumb({super.key, required this.item});
+
+  Widget _placeholder() => Container(
+        color: kAccent.withOpacity(.15),
+        child: Icon(categoryIcon(item.category), color: kAccent),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: SizedBox(
+        width: 52,
+        height: 52,
+        child: item.image != null
+            ? Image.file(
+                File(store.imgPath(item.image!)),
+                fit: BoxFit.cover,
+                cacheWidth: 160,
+                errorBuilder: (_, __, ___) => _placeholder(),
+              )
+            : _placeholder(),
+      ),
+    );
+  }
+}
+
+Widget _miniButton(IconData i, VoidCallback f, {String? tip, Color? color}) {
+  return IconButton(
+    tooltip: tip,
+    onPressed: f,
+    icon: Icon(i, size: 20),
+    color: color,
+    visualDensity: VisualDensity.compact,
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+  );
+}
+
+class PartTile extends StatelessWidget {
+  final Part item;
+  final bool showBin;
+  final bool showLocate;
+
+  const PartTile({
+    super.key,
+    required this.item,
+    this.showBin = true,
+    this.showLocate = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bin = store.binById(item.binId);
+    final t = Theme.of(context);
+    final sub = <String>[item.category, if (item.value.isNotEmpty) item.value];
+    final grey = t.colorScheme.onSurfaceVariant;
+    return InkWell(
+      onTap: () => openPartForm(context, item: item),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(12, 10, 6, 10),
+        child: Row(
+          children: [
+            PartThumb(item: item),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(item.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w600)),
+                  Text(sub.join(' • '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.textTheme.bodySmall?.copyWith(color: grey)),
+                  if (item.tags.isNotEmpty)
+                    Text(item.tags.map((x) => '#$x').join('  '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: t.textTheme.bodySmall?.copyWith(color: grey)),
+                  if (item.low)
+                    Text('ناقص ${item.shortage} • الحد الأدنى ${item.minQty}',
+                        style: t.textTheme.bodySmall?.copyWith(
+                            color: kWarn, fontWeight: FontWeight.w600)),
+                  if (showBin && bin != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Row(
+                        children: [
+                          Icon(Icons.inventory_2_outlined,
+                              size: 13, color: Color(bin.color)),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(store.binLabel(bin),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: t.textTheme.bodySmall
+                                    ?.copyWith(color: kAccent)),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (showLocate && bin != null)
+              _miniButton(Icons.place_outlined, () => store.showOnMap(bin.id),
+                  tip: 'عرض على الخريطة', color: kAccent),
+            _miniButton(Icons.remove, () {
+              if (item.qty > 0) {
+                item.qty--;
+                store.changed();
+              }
+            }),
+            SizedBox(
+              width: 28,
+              child: Text(
+                '${item.qty}',
+                textAlign: TextAlign.center,
+                style: t.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: item.qty == 0 ? kArrow : (item.low ? kWarn : null),
+                ),
+              ),
+            ),
+            _miniButton(Icons.add, () {
+              item.qty++;
+              store.changed();
+            }),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  صفحة القطع + البحث
+// ------------------------------------------------------------
+class PartsPage extends StatefulWidget {
+  const PartsPage({super.key});
+
+  @override
+  State<PartsPage> createState() => _PartsPageState();
+}
+
+class _PartsPageState extends State<PartsPage> {
+  final q = TextEditingController();
+  String cat = 'الكل';
+  String? tag;
+
+  @override
+  void dispose() {
+    q.dispose();
+    super.dispose();
+  }
+
+  List<Part> _filtered() {
+    final tokens =
+        norm(q.text).split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
+    final res = store.parts.where((p) {
+      if (cat == 'ناقصة') {
+        if (!p.low) return false;
+      } else if (cat != 'الكل' && p.category != cat) {
+        return false;
+      }
+      if (tag != null && !p.tags.contains(tag)) return false;
+      if (tokens.isEmpty) return true;
+      final hay = norm(
+          '${p.name} ${p.value} ${p.category} ${p.notes} ${p.tags.join(' ')} ${store.binLabel(store.binById(p.binId))}');
+      return tokens.every(hay.contains);
+    }).toList();
+    res.sort((a, b) => norm(a.name).compareTo(norm(b.name)));
+    return res;
+  }
+
+  void _add() {
+    if (store.bins.isEmpty) {
+      snack(context, 'أضف علبة على الخريطة أولاً');
+      store.setTab(0);
+      return;
+    }
+    openPartForm(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final tags = store.allTags;
+        if (tag != null && !tags.contains(tag)) tag = null;
+        final list = _filtered();
+        final t = Theme.of(context);
+        return Scaffold(
+          backgroundColor: Colors.transparent,
+          floatingActionButton: FloatingActionButton.extended(
+            onPressed: _add,
+            icon: const Icon(Icons.add),
+            label: const Text('إضافة قطعة'),
+          ),
+          body: CustomScrollView(
+            slivers: [
+              SliverAppBar.large(
+                title: const Text('القطع'),
+                actions: [
+                  IconButton(
+                    tooltip: 'تصدير القطع (Excel / CSV)',
+                    icon: const Icon(Icons.file_download_outlined),
+                    onPressed: () => showExportSheet(context),
+                  ),
+                  const ThemeButton(),
+                ],
+              ),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: TextField(
+                    controller: q,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      hintText: 'ابحث بالاسم أو القيمة أو الوسم…',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: q.text.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.close),
+                              onPressed: () => setState(q.clear),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: SizedBox(
+                  height: 52,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    children: [
+                      for (final c in ['الكل', 'ناقصة', ...kCategories])
+                        Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 8),
+                          child: ChoiceChip(
+                            label: Text(c),
+                            selected: cat == c,
+                            onSelected: (_) => setState(() => cat = c),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              if (tags.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 48,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      children: [
+                        for (final x in tags)
+                          Padding(
+                            padding: const EdgeInsetsDirectional.only(end: 8),
+                            child: FilterChip(
+                              label: Text('#$x'),
+                              selected: tag == x,
+                              onSelected: (v) =>
+                                  setState(() => tag = v ? x : null),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (list.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(40),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                              store.parts.isEmpty
+                                  ? Icons.inventory_2_outlined
+                                  : Icons.search_off,
+                              size: 64,
+                              color: t.colorScheme.onSurfaceVariant),
+                          const SizedBox(height: 16),
+                          Text(
+                              store.parts.isEmpty
+                                  ? 'لا توجد قطع بعد'
+                                  : 'لا توجد نتائج',
+                              style: t.textTheme.titleMedium),
+                          if (store.parts.isEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              'أضف علبة على الخريطة ثم سجّل القطع بداخلها، أو استورد قطعك من ملف CSV من تبويب الأدوات.',
+                              textAlign: TextAlign.center,
+                              style: t.textTheme.bodyMedium?.copyWith(
+                                  color: t.colorScheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 100),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (c, i) => GroupItem(
+                        index: i,
+                        count: list.length,
+                        color: panelColor(c),
+                        child: PartTile(item: list[i]),
+                      ),
+                      childCount: list.length,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  صفحة الناقص (قائمة المشتريات)
+// ------------------------------------------------------------
+class ShoppingPage extends StatelessWidget {
+  const ShoppingPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final list = store.parts.where((p) => p.low).toList()
+          ..sort((a, b) => b.shortage.compareTo(a.shortage));
+        final t = Theme.of(context);
+        return Scaffold(
+          backgroundColor: Colors.transparent,
+          body: CustomScrollView(
+            slivers: [
+              SliverAppBar.large(
+                title: const Text('الناقص'),
+                actions: [
+                  PopupMenuButton<String>(
+                    tooltip: 'تصدير قائمة المشتريات',
+                    icon: const Icon(Icons.file_download_outlined),
+                    onSelected: (v) =>
+                        exportParts(context, xlsx: v == 'xlsx', onlyLow: true),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'xlsx', child: Text('Excel (.xlsx)')),
+                      PopupMenuItem(value: 'csv', child: Text('CSV')),
+                    ],
+                  ),
+                  const ThemeButton(),
+                ],
+              ),
+              if (list.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(40),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.check_circle_outline,
+                              size: 64, color: t.colorScheme.onSurfaceVariant),
+                          const SizedBox(height: 16),
+                          Text('لا توجد قطع ناقصة',
+                              style: t.textTheme.titleMedium),
+                          const SizedBox(height: 6),
+                          Text(
+                            'حدّد "الحد الأدنى للكمية" عند تعديل أي قطعة، وستظهر هنا عندما تنزل كميتها عنه.',
+                            textAlign: TextAlign.center,
+                            style: t.textTheme.bodyMedium?.copyWith(
+                                color: t.colorScheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else ...[
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                    child: Text(
+                      '${list.length} صنف تحت الحد الأدنى',
+                      style: t.textTheme.bodyMedium
+                          ?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (c, i) => GroupItem(
+                        index: i,
+                        count: list.length,
+                        color: panelColor(c),
+                        child: PartTile(item: list[i]),
+                      ),
+                      childCount: list.length,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  صفحة الأدوات
+// ------------------------------------------------------------
+class ToolsPage extends StatelessWidget {
+  const ToolsPage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final items = <_ToolItem>[
+      _ToolItem(
+        Icons.palette_outlined,
+        'حاسبة ألوان المقاومات',
+        'من الألوان إلى القيمة، أو من القيمة إلى الألوان',
+        () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const ResistorCalcPage())),
+      ),
+      _ToolItem(
+        Icons.file_download_outlined,
+        'تصدير القطع',
+        'ملف Excel (.xlsx) أو CSV',
+        () => showExportSheet(context),
+      ),
+      _ToolItem(
+        Icons.file_upload_outlined,
+        'استيراد قطع من ملف CSV',
+        'الأعمدة: العلبة، اسم القطعة، التصنيف، القيمة، الكمية',
+        () => importCsv(context),
+      ),
+      _ToolItem(
+        Icons.backup_outlined,
+        'نسخة احتياطية',
+        'حفظ كل البيانات والصور في ملف واحد',
+        () => exportBackup(context),
+      ),
+      _ToolItem(
+        Icons.restore_outlined,
+        'استعادة نسخة احتياطية',
+        'استبدال البيانات الحالية بنسخة محفوظة',
+        () => restoreBackup(context),
+      ),
+    ];
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: CustomScrollView(
+        slivers: [
+          const SliverAppBar.large(
+            title: Text('الأدوات'),
+            actions: [ThemeButton()],
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (c, i) => GroupItem(
+                  index: i,
+                  count: items.length,
+                  color: panelColor(c),
+                  child: ListTile(
+                    contentPadding:
+                        const EdgeInsetsDirectional.fromSTEB(20, 6, 16, 6),
+                    leading: Icon(items[i].icon, color: kAccent),
+                    title: Text(items[i].title),
+                    subtitle: Text(items[i].subtitle),
+                    onTap: items[i].onTap,
+                  ),
+                ),
+                childCount: items.length,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ToolItem {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  _ToolItem(this.icon, this.title, this.subtitle, this.onTap);
+}
+
+// ------------------------------------------------------------
+//  حاسبة ألوان المقاومات
+// ------------------------------------------------------------
+class _RC {
+  final String name;
+  final Color color;
+  final int? digit;
+  final double? mult;
+  final double? tol;
+  const _RC(this.name, this.color, this.digit, this.mult, this.tol);
+}
+
+const _rcColors = <_RC>[
+  _RC('أسود', Color(0xFF111111), 0, 1, null),
+  _RC('بني', Color(0xFF7B3F00), 1, 10, 1),
+  _RC('أحمر', Color(0xFFE53935), 2, 100, 2),
+  _RC('برتقالي', Color(0xFFFB8C00), 3, 1e3, null),
+  _RC('أصفر', Color(0xFFFDD835), 4, 1e4, null),
+  _RC('أخضر', Color(0xFF43A047), 5, 1e5, 0.5),
+  _RC('أزرق', Color(0xFF1E88E5), 6, 1e6, 0.25),
+  _RC('بنفسجي', Color(0xFF8E24AA), 7, 1e7, 0.1),
+  _RC('رمادي', Color(0xFF9E9E9E), 8, 1e8, 0.05),
+  _RC('أبيض', Color(0xFFF5F5F5), 9, 1e9, null),
+  _RC('ذهبي', Color(0xFFC9A227), null, 0.1, 5),
+  _RC('فضي', Color(0xFFBDBDBD), null, 0.01, 10),
+];
+
+String fmtOhm(double v) {
+  String trim(double x) {
+    var s = x.toStringAsFixed(3);
+    if (s.contains('.')) {
+      s = s.replaceAll(RegExp(r'0+$'), '');
+      s = s.replaceAll(RegExp(r'\.$'), '');
+    }
+    return s;
+  }
+
+  if (v >= 1e9) return '${trim(v / 1e9)}GΩ';
+  if (v >= 1e6) return '${trim(v / 1e6)}MΩ';
+  if (v >= 1e3) return '${trim(v / 1e3)}kΩ';
+  return '${trim(v)}Ω';
+}
+
+String fmtTol(double t) {
+  final s = t == t.roundToDouble() ? t.toStringAsFixed(0) : '$t';
+  return '±$s%';
+}
+
+/// يحلل نصاً مثل 4.7k أو 470 أو 2M2 أو 4R7 إلى أوم
+double? parseOhms(String input) {
+  var t = latinDigits(input).trim();
+  t = t.replaceAll(RegExp('ohms?', caseSensitive: false), '');
+  t = t.replaceAll(RegExp('[\\s\u03A9\u2126\u03C9]'), '').replaceAll(',', '.');
+  if (t.isEmpty) return null;
+  final a = RegExp(r'^(\d+)([kKmMgGrR])(\d*)$').firstMatch(t);
+  if (a != null) {
+    final unit = a.group(2)!.toLowerCase();
+    final mult = unit == 'k'
+        ? 1e3
+        : unit == 'm'
+            ? 1e6
+            : unit == 'g'
+                ? 1e9
+                : 1.0;
+    final frac = a.group(3)!;
+    final base = double.tryParse('${a.group(1)}.${frac.isEmpty ? '0' : frac}');
+    return base == null ? null : base * mult;
+  }
+  final b = RegExp(r'^(\d*\.?\d+)([kKmMgG]?)$').firstMatch(t);
+  if (b != null) {
+    final unit = b.group(2)!.toLowerCase();
+    final mult = unit == 'k'
+        ? 1e3
+        : unit == 'm'
+            ? 1e6
+            : unit == 'g'
+                ? 1e9
+                : 1.0;
+    final base = double.tryParse(b.group(1)!);
+    return base == null ? null : base * mult;
+  }
+  return null;
+}
+
+class ResistorCalcPage extends StatefulWidget {
+  final bool pick;
+  const ResistorCalcPage({super.key, this.pick = false});
+
+  @override
+  State<ResistorCalcPage> createState() => _ResistorCalcPageState();
+}
+
+class _ResistorCalcPageState extends State<ResistorCalcPage> {
+  int mode = 4;
+  // فهارس الألوان في _rcColors
+  List<int> s4 = [4, 7, 2, 10]; // أصفر بنفسجي أحمر ذهبي = 4.7kΩ ±5%
+  List<int> s5 = [1, 0, 0, 1, 1]; // بني أسود أسود بني بني = 1kΩ ±1%
+  final valueC = TextEditingController();
+  String note = '';
+
+  @override
+  void dispose() {
+    valueC.dispose();
+    super.dispose();
+  }
+
+  List<int> get bands => mode == 4 ? s4 : s5;
+
+  double get ohms {
+    final b = bands;
+    final n = b.length;
+    var d = 0;
+    for (var i = 0; i < n - 2; i++) {
+      d = d * 10 + (_rcColors[b[i]].digit ?? 0);
+    }
+    return d * (_rcColors[b[n - 2]].mult ?? 1.0);
+  }
+
+  double get tol => _rcColors[bands.last].tol ?? 20.0;
+
+  bool _allowed(int bandIndex, _RC c) {
+    final n = bands.length;
+    if (bandIndex == n - 1) return c.tol != null;
+    if (bandIndex == n - 2) return c.mult != null;
+    if (bandIndex == 0) return c.digit != null && c.digit != 0;
+    return c.digit != null;
+  }
+
+  String _bandLabel(int i) {
+    final n = bands.length;
+    if (i == n - 1) return 'السماحية';
+    if (i == n - 2) return 'المضاعف';
+    return 'الرقم ${i + 1}';
+  }
+
+  void _fromValue() {
+    final v = parseOhms(valueC.text);
+    if (v == null || v <= 0) {
+      setState(() => note = 'اكتب قيمة صحيحة مثل 4.7k أو 470 أو 2M2');
+      return;
+    }
+    final n = mode == 4 ? 2 : 3;
+    final e = v.toStringAsExponential(n - 1); // مثل 4.70e+3
+    final parts = e.split('e');
+    final digits = parts[0].replaceAll('.', '');
+    final exp = int.parse(parts[1].replaceAll('+', ''));
+    final m = exp - (n - 1);
+    final target = math.pow(10, m).toDouble();
+    final mi = _rcColors.indexWhere(
+        (c) => c.mult != null && ((c.mult! - target).abs() < target * 1e-9));
+    if (mi < 0) {
+      setState(() => note = 'هذه القيمة خارج نطاق ألوان المقاومات');
+      return;
+    }
+    final out = <int>[];
+    for (final ch in digits.split('')) {
+      out.add(_rcColors.indexWhere((c) => c.digit == int.parse(ch)));
+    }
+    setState(() {
+      final tolIdx = bands.last;
+      final next = [...out, mi, tolIdx];
+      if (mode == 4) {
+        s4 = next;
+      } else {
+        s5 = next;
+      }
+      final got = ohms;
+      note = ((got - v).abs() > v * 1e-6)
+          ? 'أقرب قيمة ممكنة بهذا العدد من الأشرطة: ${fmtOhm(got)}'
+          : '';
+    });
+  }
+
+  Widget _resistor() {
+    final b = bands;
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: SizedBox(
+        height: 84,
+        child: Row(
+          children: [
+            Container(width: 30, height: 6, color: Colors.grey),
+            Expanded(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 26),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFD8B98A),
+                  borderRadius: BorderRadius.circular(26),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    for (var i = 0; i < b.length; i++)
+                      Container(width: 14, color: _rcColors[b[i]].color),
+                  ],
+                ),
+              ),
+            ),
+            Container(width: 30, height: 6, color: Colors.grey),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final b = bands;
+    final value = fmtOhm(ohms);
+    return Scaffold(
+      appBar: AppBar(title: const Text('حاسبة ألوان المقاومات')),
+      body: ListView(
+        padding: EdgeInsets.fromLTRB(
+            16, 8, 16, 32 + MediaQuery.of(context).viewPadding.bottom),
+        children: [
+          Center(
+            child: SegmentedButton<int>(
+              segments: const [
+                ButtonSegment(value: 4, label: Text('4 أشرطة')),
+                ButtonSegment(value: 5, label: Text('5 أشرطة')),
+              ],
+              selected: {mode},
+              onSelectionChanged: (s) => setState(() {
+                mode = s.first;
+                note = '';
+              }),
+            ),
+          ),
+          const SizedBox(height: 16),
+          _resistor(),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: panelColor(context),
+              borderRadius: BorderRadius.circular(28),
+            ),
+            child: Column(
+              children: [
+                Text(value,
+                    style: t.textTheme.displaySmall
+                        ?.copyWith(fontWeight: FontWeight.w700)),
+                Text(fmtTol(tol),
+                    style: t.textTheme.titleMedium
+                        ?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: value));
+                        snack(context, 'تم نسخ القيمة');
+                      },
+                      icon: const Icon(Icons.copy, size: 18),
+                      label: const Text('نسخ'),
+                    ),
+                    if (widget.pick) ...[
+                      const SizedBox(width: 12),
+                      FilledButton.icon(
+                        onPressed: () => Navigator.pop(context, value),
+                        icon: const Icon(Icons.check),
+                        label: const Text('استخدام القيمة'),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          for (var i = 0; i < b.length; i++) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8, top: 4),
+              child: Row(
+                children: [
+                  Text(_bandLabel(i),
+                      style: t.textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(width: 8),
+                  Text(_rcColors[b[i]].name,
+                      style: t.textTheme.bodySmall
+                          ?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+                ],
+              ),
+            ),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (var k = 0; k < _rcColors.length; k++)
+                  if (_allowed(i, _rcColors[k]))
+                    GestureDetector(
+                      onTap: () => setState(() {
+                        bands[i] = k;
+                        note = '';
+                      }),
+                      child: Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: _rcColors[k].color,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: b[i] == k
+                                ? kAccent
+                                : t.colorScheme.outlineVariant,
+                            width: b[i] == k ? 3 : 1,
+                          ),
+                        ),
+                        child: b[i] == k
+                            ? Icon(Icons.check,
+                                size: 18, color: onColor(_rcColors[k].color))
+                            : null,
+                      ),
+                    ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+          const SizedBox(height: 12),
+          Text('من القيمة إلى الألوان',
+              style:
+                  t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: TextField(
+              controller: valueC,
+              keyboardType: TextInputType.text,
+              onSubmitted: (_) => _fromValue(),
+              decoration: InputDecoration(
+                hintText: 'مثال: 4.7k أو 470 أو 2M2',
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.arrow_forward),
+                  onPressed: _fromValue,
+                ),
+              ),
+            ),
+          ),
+          if (note.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(note,
+                  style: t.textTheme.bodySmall?.copyWith(color: kWarn)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------
+//  نموذج إضافة / تعديل قطعة
+// ------------------------------------------------------------
+class PartForm extends StatefulWidget {
+  final Part? item;
+  final String? binId;
+
+  const PartForm({super.key, this.item, this.binId});
+
+  @override
+  State<PartForm> createState() => _PartFormState();
+}
+
+class _PartFormState extends State<PartForm> {
+  late final nameC = TextEditingController(text: widget.item?.name ?? '');
+  late final valueC = TextEditingController(text: widget.item?.value ?? '');
+  late final notesC = TextEditingController(text: widget.item?.notes ?? '');
+  late final qtyC = TextEditingController(text: '${widget.item?.qty ?? 1}');
+  late final minC = TextEditingController(
+      text: (widget.item?.minQty ?? 0) > 0 ? '${widget.item!.minQty}' : '');
+  final tagC = TextEditingController();
+  late String category = widget.item?.category ?? kCategories.first;
+  late String? binId = _initialBin();
+  late String? image = widget.item?.image;
+  late final List<String> tags = [...?widget.item?.tags];
+  String? newImage; // صورة التقطت في هذه الجلسة ولم تُحفظ بعد
+  bool saved = false;
+
+  String? _initialBin() {
+    final wanted = widget.item?.binId ?? widget.binId;
+    if (wanted != null && store.binById(wanted) != null) return wanted;
+    for (final b in store.bins) {
+      if (b.mapId == store.currentMapId) return b.id;
+    }
+    return store.bins.isNotEmpty ? store.bins.first.id : null;
+  }
+
+  @override
+  void dispose() {
+    if (!saved && newImage != null) store.deleteImage(newImage);
+    nameC.dispose();
+    valueC.dispose();
+    notesC.dispose();
+    qtyC.dispose();
+    minC.dispose();
+    tagC.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pick() async {
+    final n = await pickImage(context, maxWidth: 1024);
+    if (n == null) return;
+    if (newImage != null) store.deleteImage(newImage);
+    setState(() {
+      newImage = n;
+      image = n;
+    });
+  }
+
+  void _step(int d) {
+    final v = parseIntLoose(qtyC.text) + d;
+    qtyC.text = '${v < 0 ? 0 : v}';
+  }
+
+  void _addTag() {
+    final parts = tagC.text.split(RegExp(r'[,،;|]'));
+    setState(() {
+      for (final p in parts) {
+        final t = p.trim().replaceAll('#', '');
+        if (t.isNotEmpty && !tags.contains(t)) tags.add(t);
+      }
+      tagC.clear();
+    });
+  }
+
+  Future<void> _calc() async {
+    final v = await Navigator.of(context).push<String>(MaterialPageRoute(
+        builder: (_) => const ResistorCalcPage(pick: true)));
+    if (v != null) setState(() => valueC.text = v);
+  }
+
+  void _save() {
+    final n = nameC.text.trim();
+    if (n.isEmpty) {
+      snack(context, 'أدخل اسم القطعة');
+      return;
+    }
+    if (binId == null) {
+      snack(context, 'اختر العلبة');
+      return;
+    }
+    if (tagC.text.trim().isNotEmpty) _addTag();
+    final q = parseIntLoose(qtyC.text);
+    final m = parseIntLoose(minC.text);
+    final p = widget.item;
+    if (p == null) {
+      store.parts.add(Part(
+        id: store.newId(),
+        binId: binId!,
+        name: n,
+        category: category,
+        value: valueC.text.trim(),
+        notes: notesC.text.trim(),
+        qty: q < 0 ? 0 : q,
+        minQty: m < 0 ? 0 : m,
+        image: image,
+        tags: [...tags],
+      ));
+    } else {
+      if (p.image != image) store.deleteImage(p.image);
+      p.binId = binId!;
+      p.name = n;
+      p.category = category;
+      p.value = valueC.text.trim();
+      p.notes = notesC.text.trim();
+      p.qty = q < 0 ? 0 : q;
+      p.minQty = m < 0 ? 0 : m;
+      p.image = image;
+      p.tags = [...tags];
+    }
+    saved = true;
+    store.changed();
+    Navigator.pop(context);
+  }
+
+  Future<void> _delete() async {
+    final p = widget.item!;
+    final ok = await confirmDialog(context, 'حذف القطعة', 'سيتم حذف "${p.name}".');
+    if (!ok || !mounted) return;
+    store.deleteImage(p.image);
+    store.parts.remove(p);
+    store.changed();
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final p = widget.item;
+    final suggestions = store.allTags.where((x) => !tags.contains(x)).toList();
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(p == null ? 'قطعة جديدة' : 'تعديل القطعة'),
+        actions: [
+          if (p != null) ...[
+            IconButton(
+              tooltip: 'عرض على الخريطة',
+              icon: const Icon(Icons.place_outlined, color: kAccent),
+              onPressed: () {
+                final id = p.binId;
+                Navigator.of(context).popUntil((r) => r.isFirst);
+                store.showOnMap(id);
+              },
+            ),
+            IconButton(
+              tooltip: 'حذف',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: _delete,
+            ),
+          ],
+        ],
+      ),
+      body: ListView(
+        padding: EdgeInsets.fromLTRB(
+            16, 8, 16, 32 + MediaQuery.of(context).viewPadding.bottom),
+        children: [
+          GestureDetector(
+            onTap: _pick,
+            child: Container(
+              height: 180,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: panelColor(context),
+                borderRadius: BorderRadius.circular(28),
+              ),
+              child: image == null
+                  ? Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.add_a_photo_outlined,
+                            size: 40, color: kAccent),
+                        const SizedBox(height: 8),
+                        Text('إضافة صورة للقطعة',
+                            style: t.textTheme.bodyMedium?.copyWith(
+                                color: t.colorScheme.onSurfaceVariant)),
+                      ],
+                    )
+                  : Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.file(File(store.imgPath(image!)),
+                            fit: BoxFit.cover),
+                        PositionedDirectional(
+                          top: 8,
+                          end: 8,
+                          child: IconButton.filledTonal(
+                            onPressed: () => setState(() => image = null),
+                            icon: const Icon(Icons.close),
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: nameC,
+            textInputAction: TextInputAction.next,
+            decoration: const InputDecoration(labelText: 'اسم القطعة'),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            value: category,
+            decoration: const InputDecoration(labelText: 'التصنيف'),
+            items: [
+              for (final c in kCategories)
+                DropdownMenuItem(value: c, child: Text(c)),
+            ],
+            onChanged: (v) => setState(() => category = v ?? category),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: valueC,
+            textInputAction: TextInputAction.next,
+            decoration: InputDecoration(
+              labelText: 'القيمة',
+              hintText: 'مثال: 10kΩ ، 100nF ، BC547',
+              suffixIcon: category == 'مقاومة'
+                  ? IconButton(
+                      tooltip: 'حاسبة ألوان المقاومة',
+                      icon: const Icon(Icons.palette_outlined),
+                      onPressed: _calc,
+                    )
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              onPressed: () => openDatasheet(
+         
