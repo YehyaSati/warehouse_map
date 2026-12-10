@@ -30,7 +30,29 @@ jobs:
 
       - run: flutter build apk --release
 
+      - name: Sign APK with the permanent key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "Missing secrets KEYSTORE_BASE64 or KEYSTORE_PASSWORD"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > release.p12
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          IN=build/app/outputs/flutter-apk/app-release.apk
+          "$BT/zipalign" -p -f 4 "$IN" aligned.apk
+          "$BT/apksigner" sign \
+            --ks release.p12 --ks-type PKCS12 --ks-key-alias warehouse \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --out warehouse-map.apk aligned.apk
+          "$BT/apksigner" verify --print-certs warehouse-map.apk
+          rm -f release.p12
+
       - uses: actions/upload-artifact@v4
         with:
           name: warehouse-map-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: warehouse-map.apk
+          
